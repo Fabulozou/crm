@@ -247,8 +247,8 @@ footer b{color:var(--ink)}
   <section class="sheetbar" id="sheetBar" aria-label="Google Sheet connection">
     <span class="sic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg></span>
     <div class="stext">
-      <b>Connected to your Google Sheet</b>
-      <p><span class="sheetstatus" id="sheetStatus">Syncing from the sheet…</span> · Agents from the sheet land in <b>New Lead</b> — contacts already in the pipeline are kept and duplicates are skipped. <a href="https://docs.google.com/spreadsheets/d/1EUHrLVVTI1X7PMigSyXrs6eQM2iG5OJH2wssI7WPTx8/edit?usp=sharing" target="_blank" rel="noopener">Open the sheet →</a></p>
+      <b>Connected to your Google Sheet — HOT LEADS-CLIENTS</b>
+      <p><span class="sheetstatus" id="sheetStatus">Syncing from the sheet…</span> · Contacts from the <b>HOT LEADS-CLIENTS</b> tab land in <b>New Lead</b> — contacts already in the pipeline are kept, and any notes written in the sheet are added to them. <a href="https://docs.google.com/spreadsheets/d/1EUHrLVVTI1X7PMigSyXrs6eQM2iG5OJH2wssI7WPTx8/edit?usp=sharing" target="_blank" rel="noopener">Open the sheet →</a></p>
     </div>
     <button class="btn teal" id="btnSyncSheet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg> Sync Sheet</button>
   </section>
@@ -709,7 +709,7 @@ $('importFile').addEventListener('change',function(){
 });
 
 /* ---------- Google Sheet sync (JSONP — no API key, no fetch/CORS) ---------- */
-var SHEET_GVIZ_URL = 'https://docs.google.com/spreadsheets/d/1EUHrLVVTI1X7PMigSyXrs6eQM2iG5OJH2wssI7WPTx8/gviz/tq?tqx=out:json&headers=1';
+var SHEET_GVIZ_URL = 'https://docs.google.com/spreadsheets/d/1EUHrLVVTI1X7PMigSyXrs6eQM2iG5OJH2wssI7WPTx8/gviz/tq?tqx=out:json&headers=0&sheet=HOT%20LEADS-CLIENTS';
 var sheetSyncing = false;
 var sheetLastSynced = null;
 
@@ -723,52 +723,171 @@ function normEmail(e){ return String(e||'').trim().toLowerCase(); }
 function normPhone(p){ return String(p||'').replace(/[^0-9]/g,''); }
 function normName(n){ return String(n||'').trim().toLowerCase().replace(/\s+/g,' '); }
 
-function isSheetDuplicate(candidate){
+function findSheetMatch(candidate){
   var ce = normEmail(candidate.email), cp = normPhone(candidate.phone), cn = normName(candidate.name);
   for(var i=0;i<contacts.length;i++){
     var c = contacts[i];
-    if(ce && normEmail(c.email) && normEmail(c.email) === ce) return true;
-    if(cp && normName(c.name) === cn && normPhone(c.phone) === cp) return true;
+    if(ce && normEmail(c.email) && normEmail(c.email) === ce) return c;
+    if(cp && normName(c.name) === cn && normPhone(c.phone) === cp) return c;
     /* No email and no phone to match on (e.g. Jordan Matin) — fall back to name alone so re-syncing never adds them twice. Same name with different email/phone above is NOT a duplicate and is kept. */
-    if(!ce && !cp && normName(c.name) === cn) return true;
+    if(!ce && !cp && normName(c.name) === cn) return c;
   }
-  return false;
+  return null;
 }
+function isSheetDuplicate(candidate){ return !!findSheetMatch(candidate); }
+
+/* When a sheet row matches a contact already in the pipeline, don't skip the row:
+   append any note content from that row (NOTES text, resume/called flags, text past
+   column H) to the existing contact's notes — unless it's already there. The contact
+   itself is never duplicated and its stage is never changed. Returns how many
+   fragments were new. */
+function mergeSheetNotes(existing, candidate){
+  var frags = candidate.noteFragments || [];
+  var missing = [];
+  frags.forEach(function(f){
+    var needle = String(f || '').trim().toLowerCase();
+    if(!needle) return;
+    var found = false;
+    (existing.notes || []).forEach(function(n){ if(String(n.text || '').toLowerCase().indexOf(needle) > -1) found = true; });
+    if(!found) missing.push(f);
+  });
+  if(missing.length){
+    existing.notes = existing.notes || [];
+    existing.notes.push({date: todayStr(), text: 'From the Google Sheet (HOT LEADS-CLIENTS): ' + missing.join(' ')});
+  }
+  return missing.length;
+}
+
+var HOT_AREAS = ['LA','LA KW','HOUSTON','DALLAS','MIAMI','VEGAS','LAS VEGAS','AUSTIN','SACRAMENTO','KW HOUSTON','SW FLORIDA','CHICAGO','GA','SAN DIEGO','NV','SAN ANTONIO','SEATTLE','PORTLAND'];
+function isEmailText(s){ return /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(String(s||'')); }
+function extractEmail(s){ var m = String(s||'').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i); return m ? m[0].trim() : ''; }
+function isPhoneText(s){ if(!s || isEmailText(s)) return false; var d = String(s).replace(/[^0-9]/g,''); return d.length >= 10; }
+function isBoolText(s){ var v = String(s||'').trim().toLowerCase(); return v === 'true' || v === 'false'; }
+function boolVal(s){ return String(s||'').trim().toLowerCase() === 'true'; }
+function isAreaText(s){ return HOT_AREAS.indexOf(String(s||'').trim().toUpperCase()) > -1; }
 
 function contactFromSheetRow(row){
   var cells = (row && row.c) ? row.c : [];
   function val(i){ return sheetCellText(cells[i]); }
-  var name = val(2);
+  var vals = [];
+  var maxCols = Math.max(cells.length, 8);
+  for(var ci=0; ci<maxCols; ci++) vals.push(val(ci));
+
+  /* Header row — skip it. Its cells contain EMAIL / FIRST NAME / LAST NAME / AREA / NOTES.
+     Cell A1 also holds a stray email (deborah.hess@compass.com) with no name/phone, so skipping the row is correct. */
+  var upperJoined = vals.join(' | ').toUpperCase();
+  var headerHits = 0;
+  ['EMAIL','FIRST NAME','LAST NAME','AREA','NOTES'].forEach(function(h){ if(upperJoined.indexOf(h) > -1) headerHits++; });
+  if(headerHits >= 3) return null;
+
+  /* Decide whether this row follows the main A–H layout:
+     A=PHONE, B=EMAIL, C=FIRST NAME, D=LAST NAME, E=AREA, F=RESUME, G=CALL, H=NOTES */
+  var aPhone = vals[0], bEmail = vals[1], cFirst = vals[2], dLast = vals[3], eArea = vals[4], fResume = vals[5], gCall = vals[6], hNotes = vals[7];
+  var mainLayout = false;
+  if(cFirst && !isEmailText(cFirst) && !isPhoneText(cFirst) && !isBoolText(cFirst)){
+    var bOk = !bEmail || isEmailText(bEmail);
+    var dOk = !dLast || (!isEmailText(dLast) && !isPhoneText(dLast) && !isBoolText(dLast));
+    var aOk = !aPhone || isPhoneText(aPhone);
+    if(bOk && dOk && aOk) mainLayout = true;
+  }
+
+  var name = '', phone = '', email = '', city = '', resumeSent = false, wasCalled = false, notesText = '';
+  var extraNotes = [];
+
+  if(mainLayout){
+    name = (cFirst + ' ' + (dLast || '')).trim().replace(/\s+/g,' ');
+    phone = aPhone || '';
+    email = bEmail ? extractEmail(bEmail) : '';
+    city = eArea || '';
+    resumeSent = boolVal(fResume);
+    wasCalled = boolVal(gCall);
+    /* H is NOTES — ignore if it somehow holds a boolean */
+    notesText = (hNotes && !isBoolText(hNotes)) ? hNotes : '';
+    /* If H looks like an email/phone that spilled over, rescue it */
+    if(notesText && isEmailText(notesText) && !email) email = extractEmail(notesText);
+    /* Columns past H — anything written out there (e.g. a full call script typed
+       beside Christian Rios) is note content too; never drop it. */
+    for(var xi=8; xi<vals.length; xi++){
+      var xv = vals[xi];
+      if(!xv || isBoolText(xv)) continue;
+      if(isEmailText(xv)){ if(!email) email = extractEmail(xv); continue; }
+      if(isPhoneText(xv)){ if(!phone) phone = xv; continue; }
+      extraNotes.push(xv);
+    }
+  } else {
+    /* Messy bottom rows — best-effort scan of every cell */
+    var nameParts = [];
+    var leftovers = [];
+    for(var i=0;i<vals.length;i++){
+      var v = vals[i];
+      if(!v) continue;
+      if(isEmailText(v)){ if(!email) email = extractEmail(v); continue; }
+      if(isPhoneText(v)){ if(!phone) phone = v; continue; }
+      if(isBoolText(v)){ if(i===5) resumeSent = boolVal(v); if(i===6) wasCalled = boolVal(v); continue; }
+      if(isAreaText(v)){ if(!city) city = v; continue; }
+      /* Text sitting in the NOTES column (H) or beyond is note content, wherever
+         the name landed — e.g. Jessica Nieto's 'EXP' in column H. */
+      if(i >= 7){ leftovers.push(v); continue; }
+      /* Short all-caps codes are notes, not part of a name */
+      if(/^[A-Z]{2,6}$/.test(v)){ leftovers.push(v); continue; }
+      /* A single cell that looks like a web address is not a name */
+      if(/^https?:\/\//i.test(v) || /\.com$/i.test(v) && v.indexOf(' ')===-1 && !email){ leftovers.push(v); continue; }
+      nameParts.push(v);
+    }
+    if(nameParts.length){
+      /* First leftover that reads like a person name (letters, 1–3 words) is the name;
+         any additional text cells become notes so nothing is lost. */
+      name = nameParts[0].trim();
+      /* If the next cell is a single-word surname and the first cell was a single word, combine them */
+      if(nameParts.length > 1 && name.indexOf(' ') === -1 && nameParts[1].trim().split(/\s+/).length === 1){
+        name = name + ' ' + nameParts[1].trim();
+        if(nameParts.length > 2) leftovers = leftovers.concat(nameParts.slice(2));
+      } else if(nameParts.length > 1){
+        leftovers = leftovers.concat(nameParts.slice(1));
+      }
+    }
+    notesText = leftovers.join(' · ');
+    if(!name && leftovers.length){
+      /* No name-column text at all — rescue a name-like leftover so the contact
+         still lands, keeping the rest (codes like EXP) as its note. */
+      for(var li=0; li<leftovers.length; li++){
+        if(!/^[A-Z]{2,6}$/.test(leftovers[li])){ name = leftovers[li]; leftovers.splice(li,1); break; }
+      }
+      notesText = leftovers.join(' · ');
+    }
+  }
+
+  name = String(name||'').trim();
   if(!name) return null;
-  var tag = val(0);
-  var phone = val(1);
-  var admin = val(3);
-  var phone2 = val(4);
-  var email = val(5);
-  var phone3 = val(6);
-  var cityRaw = val(7);
-  var city = cityRaw;
-  if(cityRaw === 'Seattle') city = 'Seattle, WA';
-  else if(cityRaw === 'Portland') city = 'Portland, OR';
-  var noteParts = ['Imported from Google Sheet.'];
-  if(tag) noteParts.push('Sheet tag: ' + tag + '.');
-  if(admin) noteParts.push('Admin: ' + admin + '.');
-  if(phone2) noteParts.push('Alt phone: ' + phone2 + '.');
-  if(phone3) noteParts.push('Alt phone: ' + phone3 + '.');
+  /* Never let a phone/email masquerade as a name */
+  if(isEmailText(name) || isPhoneText(name)) return null;
+
+  /* Note fragments are the row's note content as separate pieces, so a sync that
+     matches an existing contact can append whichever pieces aren't already in
+     that contact's notes (see mergeSheetNotes). */
+  var fragments = [];
+  if(resumeSent) fragments.push('Resume sent.');
+  if(wasCalled) fragments.push('Called.');
+  if(notesText) fragments.push(notesText);
+  extraNotes.forEach(function(x){ fragments.push(x); });
+
+  var noteParts = ['Imported from Google Sheet — Hot Leads (HOT LEADS-CLIENTS tab).'].concat(fragments);
+
   return {
     id: uid(),
     name: name,
     company: '',
-    email: email,
-    phone: phone,
+    email: email || '',
+    phone: phone || '',
     type: 'VA Client — Realtor',
     stage: 'new',
-    city: city,
-    source: 'Google Sheet',
+    city: city || '',
+    source: 'Google Sheet — Hot Leads',
     address: '',
-    tags: tag ? [tag] : [],
+    tags: ['Hot Leads'],
     last: '',
     next: '',
+    noteFragments: fragments,
     notes: [{date: todayStr(), text: noteParts.join(' ')}]
   };
 }
@@ -821,20 +940,30 @@ function syncSheet(isAuto){
     cleanup();
     sheetSyncing = false;
     if(btn) btn.classList.remove('syncing');
-    var added = 0, skipped = 0, total = 0;
+    var added = 0, skipped = 0, total = 0, merged = 0;
     resp.table.rows.forEach(function(row){
       var candidate = contactFromSheetRow(row);
       if(!candidate) return;
       total++;
-      if(isSheetDuplicate(candidate)){ skipped++; return; }
+      var existing = findSheetMatch(candidate);
+      if(existing){
+        /* Already in the pipeline — keep the contact as-is (stage untouched) and
+           merge in any sheet notes it doesn't have yet. */
+        if(mergeSheetNotes(existing, candidate) > 0) merged++;
+        else skipped++;
+        return;
+      }
       contacts.push(candidate);
       added++;
     });
     sheetLastSynced = new Date();
     var timeLabel = sheetLastSynced.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit'});
-    setSheetStatus('Last synced ' + timeLabel + ' — ' + total + ' contacts in the sheet, ' + added + ' new added, ' + skipped + ' duplicate' + (skipped===1?'':'s') + ' skipped', 'ok');
+    var statusMsg = 'Last synced ' + timeLabel + ' — ' + total + ' contacts in the sheet, ' + added + ' new added, ' + skipped + ' duplicate' + (skipped===1?'':'s') + ' skipped';
+    if(merged > 0) statusMsg += ', notes merged into ' + merged + ' existing contact' + (merged===1?'':'s');
+    setSheetStatus(statusMsg, 'ok');
     render();
     if(added > 0) toast('Sheet synced ✓ ' + added + ' new contact' + (added===1?'':'s') + ' added from Google Sheet');
+    else if(merged > 0) toast('Sheet synced ✓ Notes from the sheet added to ' + merged + ' existing contact' + (merged===1?'':'s'));
     else if(!isAuto) toast('Sheet synced ✓ Everything was already in the pipeline');
   }
 
